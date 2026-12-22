@@ -1145,6 +1145,10 @@ class _GLMAsyncModels:
 
         if thinking_payload := _glm_thinking_payload(model, config):
             payload["thinking"] = thinking_payload
+        elif model.lower().startswith("deepseek"):
+            # DeepSeek enables thinking mode by default (effort=high). hCaptcha
+            # calls must fit the response budget, so disable thinking for them.
+            payload["thinking"] = {"type": "disabled"}
 
         payload.update({k: v for k, v in kwargs.items() if k not in {"config"}})
         return payload
