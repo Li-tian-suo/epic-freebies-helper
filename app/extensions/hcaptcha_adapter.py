@@ -146,6 +146,48 @@ class _RemappedPoint:
         self.y = y
 
 
+def _clamp_points_into_bounds(
+    points: list[Any],
+    *,
+    challenge_bbox: dict[str, float] | None,
+    clickable_bounds: tuple[float, float, float, float] | None,
+    tolerance_ratio: float = 0.15,
+) -> list[_RemappedPoint] | None:
+    """Nudge points that only slightly overshoot the challenge area.
+
+    Models often pick the reference tiles next to the tile grid, landing just
+    outside the challenge bounds. Clamp those points back into the valid area
+    (within a small tolerance) instead of failing the whole captcha.
+    """
+    if not points or challenge_bbox is None:
+        return None
+    bounds = clickable_bounds or (
+        float(challenge_bbox["x"]),
+        float(challenge_bbox["y"]),
+        float(challenge_bbox["x"]) + float(challenge_bbox["width"]),
+        float(challenge_bbox["y"]) + float(challenge_bbox["height"]),
+    )
+    x_min, y_min, x_max, y_max = bounds
+    if x_max <= x_min or y_max <= y_min:
+        return None
+    tolerance_x = (x_max - x_min) * tolerance_ratio
+    tolerance_y = (y_max - y_min) * tolerance_ratio
+    clamped: list[_RemappedPoint] = []
+    for point in points:
+        x, y = float(point.x), float(point.y)
+        if x < x_min - tolerance_x or x > x_max + tolerance_x:
+            return None
+        if y < y_min - tolerance_y or y > y_max + tolerance_y:
+            return None
+        clamped.append(
+            _RemappedPoint(
+                min(max(x, x_min + 2.0), x_max - 2.0),
+                min(max(y, y_min + 2.0), y_max - 2.0),
+            )
+        )
+    return clamped
+
+
 def _remap_image_space_points(
     points: list[Any],
     *,
@@ -755,11 +797,10 @@ def apply_hcaptcha_drag_patch() -> None:
                     "//div[@class='challenge-view']"
                 ).bounding_box()
                 base_prompt = self._match_user_prompt(job_type)
-                image_grid_bounds = (
-                    _detect_clickable_grid_bounds(raw)
-                    if _is_count_selection_question(base_prompt)
-                    else None
-                )
+                # Grid detection is cheap and only matches real tile grids, so run it for
+                # every label-select challenge: it gives the model the "reference tiles
+                # outside the grid" constraint even when the question text is unavailable.
+                image_grid_bounds = _detect_clickable_grid_bounds(raw)
                 clickable_bounds = None
                 if image_grid_bounds is not None and challenge_bbox is not None:
                     clickable_bounds = _map_image_bounds_to_page(
@@ -804,6 +845,25 @@ def apply_hcaptcha_drag_patch() -> None:
                         )
                         points = remapped_points
                         validation_error = None
+                if validation_error is not None:
+                    clamped_points = _clamp_points_into_bounds(
+                        points,
+                        challenge_bbox=challenge_bbox,
+                        clickable_bounds=clickable_bounds,
+                    )
+                    if clamped_points is not None:
+                        logger.warning(
+                            "Clamped hCaptcha points into the challenge area | "
+                            "original={} clamped={}",
+                            [(point.x, point.y) for point in points],
+                            [(point.x, point.y) for point in clamped_points],
+                        )
+                        points = clamped_points
+                        validation_error = _point_answer_validation_error(
+                            points,
+                            challenge_bbox=challenge_bbox,
+                            clickable_bounds=clickable_bounds,
+                        )
                 if validation_error is not None:
                     logger.warning(
                         "Rejected unsafe hCaptcha point answer | reason={}", validation_error
@@ -888,4 +948,5 @@ def apply_hcaptcha_drag_patch() -> None:
     patched_challenge_image_drag_drop._epic_drag_source_patch = True
     RoboticArm.challenge_image_drag_drop = patched_challenge_image_drag_drop
     logger.info("hCaptcha local solvers, point guards, and response patches loaded")
+
 
