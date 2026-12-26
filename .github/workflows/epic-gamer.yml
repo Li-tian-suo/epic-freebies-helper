@@ -1,4 +1,4 @@
-name: Epic Awesome Gamer (Scheduled)
+﻿name: Epic Awesome Gamer (Scheduled)
 
 on:
   workflow_dispatch: # 手动触发
@@ -92,6 +92,7 @@ jobs:
           GLM_BASE_URL: ${{ secrets.GLM_BASE_URL }}
           GLM_MODEL: ${{ vars.GLM_MODEL || secrets.GLM_MODEL }}
           GLM_REQUEST_TIMEOUT_SECONDS: ${{ vars.GLM_REQUEST_TIMEOUT_SECONDS || '110' }}
+          PROMOTION_TIMEOUT_SECONDS: ${{ vars.PROMOTION_TIMEOUT_SECONDS || '420' }}
           CHALLENGE_CLASSIFIER_MODEL: ${{ vars.CHALLENGE_CLASSIFIER_MODEL || secrets.CHALLENGE_CLASSIFIER_MODEL }}
           IMAGE_CLASSIFIER_MODEL: ${{ vars.IMAGE_CLASSIFIER_MODEL || secrets.IMAGE_CLASSIFIER_MODEL }}
           SPATIAL_POINT_REASONER_MODEL: ${{ vars.SPATIAL_POINT_REASONER_MODEL || secrets.SPATIAL_POINT_REASONER_MODEL }}
@@ -242,3 +243,4 @@ jobs:
           name: epic-screenshots-${{ github.run_id }}
           path: app/volumes/screenshots/
           retention-days: 7
+
