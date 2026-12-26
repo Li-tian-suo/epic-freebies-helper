@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 import asyncio
 import itertools
 from contextlib import suppress
@@ -136,6 +136,49 @@ def _map_image_bounds_to_page(
         float(challenge_bbox["x"]) + x_max * scale_x,
         float(challenge_bbox["y"]) + y_max * scale_y,
     )
+
+
+class _RemappedPoint:
+    __slots__ = ("x", "y")
+
+    def __init__(self, x: float, y: float):
+        self.x = x
+        self.y = y
+
+
+def _remap_image_space_points(
+    points: list[Any],
+    *,
+    challenge_screenshot: Path,
+    challenge_bbox: dict[str, float],
+) -> list[_RemappedPoint] | None:
+    """Translate points that a model answered in challenge-image pixels.
+
+    The prompt asks for page coordinates, but some models (DeepSeek through the
+    GLM-compatible adapter, for example) answer in the cropped challenge image's
+    pixel space instead. Map those back into page coordinates when every point
+    lands inside the image.
+    """
+    if not points:
+        return None
+    image = cv2.imread(str(challenge_screenshot))
+    if image is None:
+        return None
+    image_height, image_width = image.shape[:2]
+    scale_x = float(challenge_bbox["width"]) / image_width
+    scale_y = float(challenge_bbox["height"]) / image_height
+    remapped: list[_RemappedPoint] = []
+    for point in points:
+        x, y = float(point.x), float(point.y)
+        if not (0 <= x <= image_width and 0 <= y <= image_height):
+            return None
+        remapped.append(
+            _RemappedPoint(
+                float(challenge_bbox["x"]) + x * scale_x,
+                float(challenge_bbox["y"]) + y * scale_y,
+            )
+        )
+    return remapped
 
 
 def _point_answer_validation_error(
@@ -733,11 +776,34 @@ def apply_hcaptcha_drag_patch() -> None:
                 )
                 logger.debug(f'[{cid+1}/{crumb_count}]ToolInvokeMessage: {response.log_message}')
 
+                points = response.points
                 validation_error = _point_answer_validation_error(
-                    response.points,
+                    points,
                     challenge_bbox=challenge_bbox,
                     clickable_bounds=clickable_bounds,
                 )
+                if validation_error is not None and challenge_bbox is not None:
+                    remapped_points = _remap_image_space_points(
+                        points,
+                        challenge_screenshot=raw,
+                        challenge_bbox=challenge_bbox,
+                    )
+                    if remapped_points is not None and (
+                        _point_answer_validation_error(
+                            remapped_points,
+                            challenge_bbox=challenge_bbox,
+                            clickable_bounds=clickable_bounds,
+                        )
+                        is None
+                    ):
+                        logger.warning(
+                            "Remapped hCaptcha points from challenge image space to page space | "
+                            "original={} remapped={}",
+                            [(point.x, point.y) for point in points],
+                            [(point.x, point.y) for point in remapped_points],
+                        )
+                        points = remapped_points
+                        validation_error = None
                 if validation_error is not None:
                     logger.warning(
                         "Rejected unsafe hCaptcha point answer | reason={}", validation_error
@@ -747,7 +813,7 @@ def apply_hcaptcha_drag_patch() -> None:
                 self._spatial_point_reasoner.cache_response(
                     path=cache_key.joinpath(f"{cache_key.name}_{cid}_model_answer.json")
                 )
-                for point in response.points:
+                for point in points:
                     await self.page.mouse.click(point.x, point.y, delay=180)
                     await self.page.wait_for_timeout(500)
 
@@ -822,3 +888,4 @@ def apply_hcaptcha_drag_patch() -> None:
     patched_challenge_image_drag_drop._epic_drag_source_patch = True
     RoboticArm.challenge_image_drag_drop = patched_challenge_image_drag_drop
     logger.info("hCaptcha local solvers, point guards, and response patches loaded")
+
