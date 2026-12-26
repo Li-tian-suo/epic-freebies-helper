@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 import os
 from pathlib import Path
 
@@ -79,6 +79,12 @@ class EpicSettings(AgentConfig):
 
     GLM_MODEL: str = Field(default="glm-4.6v", description="GLM vision-capable default model")
     GLM_REQUEST_TIMEOUT_SECONDS: float = Field(default=50.0, gt=5.0, le=120.0)
+    PROMOTION_TIMEOUT_SECONDS: float = Field(
+        default=420.0,
+        gt=0.0,
+        le=3600.0,
+        description="Wall-clock budget for claiming one free promotion",
+    )
 
     BROWSER_BACKEND: str = Field(
         default="auto", description="Supported values: auto, camoufox, playwright"
@@ -233,3 +239,4 @@ settings = EpicSettings()
 settings.ignore_request_questions = ["Please drag the crossing to complete the lines"]
 apply_llm_patch(settings)
 apply_hcaptcha_drag_patch()
+
