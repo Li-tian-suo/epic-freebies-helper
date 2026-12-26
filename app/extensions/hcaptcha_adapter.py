@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 import asyncio
 import itertools
 from contextlib import suppress
@@ -807,63 +807,83 @@ def apply_hcaptcha_drag_patch() -> None:
                         image_grid_bounds, challenge_screenshot=raw, challenge_bbox=challenge_bbox
                     )
 
-                user_prompt = _build_point_prompt(
-                    base_prompt, challenge_bbox=challenge_bbox, clickable_bounds=clickable_bounds
-                )
-                response = await self._spatial_point_reasoner(
-                    challenge_screenshot=raw,
-                    grid_divisions=projection,
-                    auxiliary_information=user_prompt,
-                )
-                logger.debug(f'[{cid+1}/{crumb_count}]ToolInvokeMessage: {response.log_message}')
-
-                points = response.points
-                validation_error = _point_answer_validation_error(
-                    points,
-                    challenge_bbox=challenge_bbox,
-                    clickable_bounds=clickable_bounds,
-                )
-                if validation_error is not None and challenge_bbox is not None:
-                    remapped_points = _remap_image_space_points(
-                        points,
-                        challenge_screenshot=raw,
+                points = []
+                validation_error = "model returned no click points"
+                for reasoner_attempt in range(1, 4):
+                    user_prompt = _build_point_prompt(
+                        base_prompt,
                         challenge_bbox=challenge_bbox,
+                        clickable_bounds=clickable_bounds,
                     )
-                    if remapped_points is not None and (
-                        _point_answer_validation_error(
-                            remapped_points,
-                            challenge_bbox=challenge_bbox,
-                            clickable_bounds=clickable_bounds,
+                    if reasoner_attempt > 1:
+                        user_prompt = (
+                            f"{user_prompt}\n\nThe previous answer was rejected: "
+                            f"{validation_error}. Return new click points that are strictly "
+                            "inside the allowed coordinate range."
                         )
-                        is None
-                    ):
-                        logger.warning(
-                            "Remapped hCaptcha points from challenge image space to page space | "
-                            "original={} remapped={}",
-                            [(point.x, point.y) for point in points],
-                            [(point.x, point.y) for point in remapped_points],
-                        )
-                        points = remapped_points
-                        validation_error = None
-                if validation_error is not None:
-                    clamped_points = _clamp_points_into_bounds(
+                    response = await self._spatial_point_reasoner(
+                        challenge_screenshot=raw,
+                        grid_divisions=projection,
+                        auxiliary_information=user_prompt,
+                    )
+                    logger.debug(
+                        f'[{cid+1}/{crumb_count}]ToolInvokeMessage: {response.log_message}'
+                    )
+
+                    points = response.points
+                    validation_error = _point_answer_validation_error(
                         points,
                         challenge_bbox=challenge_bbox,
                         clickable_bounds=clickable_bounds,
                     )
-                    if clamped_points is not None:
-                        logger.warning(
-                            "Clamped hCaptcha points into the challenge area | "
-                            "original={} clamped={}",
-                            [(point.x, point.y) for point in points],
-                            [(point.x, point.y) for point in clamped_points],
+                    if validation_error is not None and challenge_bbox is not None:
+                        remapped_points = _remap_image_space_points(
+                            points,
+                            challenge_screenshot=raw,
+                            challenge_bbox=challenge_bbox,
                         )
-                        points = clamped_points
-                        validation_error = _point_answer_validation_error(
+                        if remapped_points is not None and (
+                            _point_answer_validation_error(
+                                remapped_points,
+                                challenge_bbox=challenge_bbox,
+                                clickable_bounds=clickable_bounds,
+                            )
+                            is None
+                        ):
+                            logger.warning(
+                                "Remapped hCaptcha points from challenge image space to page space | "
+                                "original={} remapped={}",
+                                [(point.x, point.y) for point in points],
+                                [(point.x, point.y) for point in remapped_points],
+                            )
+                            points = remapped_points
+                            validation_error = None
+                    if validation_error is not None:
+                        clamped_points = _clamp_points_into_bounds(
                             points,
                             challenge_bbox=challenge_bbox,
                             clickable_bounds=clickable_bounds,
                         )
+                        if clamped_points is not None:
+                            logger.warning(
+                                "Clamped hCaptcha points into the challenge area | "
+                                "original={} clamped={}",
+                                [(point.x, point.y) for point in points],
+                                [(point.x, point.y) for point in clamped_points],
+                            )
+                            points = clamped_points
+                            validation_error = _point_answer_validation_error(
+                                points,
+                                challenge_bbox=challenge_bbox,
+                                clickable_bounds=clickable_bounds,
+                            )
+                    if validation_error is None:
+                        break
+                    logger.warning(
+                        "hCaptcha point answer rejected (attempt {}/3) | reason={}",
+                        reasoner_attempt,
+                        validation_error,
+                    )
                 if validation_error is not None:
                     logger.warning(
                         "Rejected unsafe hCaptcha point answer | reason={}", validation_error
