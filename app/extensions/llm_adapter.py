@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 import ast
 import base64
 import json
@@ -945,6 +945,10 @@ def _coerce_payload_for_schema(payload: dict[str, Any], schema: Any, text: str) 
             payload.get(challenge_type_field)
             or payload.get("challenge_type")
             or payload.get("request_type")
+            or payload.get("task_type")
+            or payload.get("type")
+            or _extract_challenge_type(str(payload.get("type") or ""))
+            or _extract_challenge_type(str(payload.get("task_type") or ""))
             or _extract_challenge_type(text)
             or _extract_challenge_type(str(payload.get("answer") or ""))
         )
@@ -1390,3 +1394,4 @@ def apply_llm_patch(settings: Any):
         return
 
     apply_gemini_patch(settings)
+
