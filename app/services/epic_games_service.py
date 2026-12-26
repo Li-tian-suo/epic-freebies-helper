@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 # Time       : 2022/1/16 0:25
 # Author     : QIN2DIM
 # GitHub     : https://github.com/QIN2DIM
@@ -555,6 +555,7 @@ class EpicGames:
     def __init__(self, page: Page):
         self.page = page
         self._promotions: List[PromotionGame] = []
+        self._page_unresponsive = False
 
     @staticmethod
     async def _locator_visible_text(locator, timeout: int | None = None) -> str:
@@ -624,7 +625,7 @@ class EpicGames:
     async def _purchase_frame_text(page: Page) -> str:
         with suppress(Exception):
             purchase_frame_body = page.frame_locator(PURCHASE_IFRAME_SELECTOR).first.locator("body")
-            frame_text = await purchase_frame_body.inner_text()
+            frame_text = await purchase_frame_body.inner_text(timeout=5000)
             if frame_text:
                 return " ".join(frame_text.upper().split())
         return ""
@@ -883,7 +884,7 @@ class EpicGames:
         if URL_CART_SUCCESS in page.url:
             return "cart success URL"
 
-        combined_text = await EpicGames._combined_text(page)
+        combined_text = await EpicGames._combined_text(page, timeout=8000, frame_timeout=3000)
         button_text = await EpicGames._purchase_button_text(page)
 
         visible_order_confirmation = [
@@ -1008,7 +1009,7 @@ class EpicGames:
             )
             # 选择器失效时，光看文本摘要很难判断真实结构，这里再存一份 HTML。
             target.joinpath(f"{safe_reason}-{stamp}.html").write_text(
-                await page.content(), encoding="utf-8"
+                await asyncio.wait_for(page.content(), timeout=15), encoding="utf-8"
             )
 
     @staticmethod
@@ -1078,7 +1079,7 @@ class EpicGames:
             if any(marker in button_text for marker in ("IN CART", "VIEW IN CART", "CHECK OUT")):
                 return True
 
-        for frame_text in await EpicGames._frame_texts(page):
+        for frame_text in await EpicGames._frame_texts(page, timeout=3000):
             if EpicGames._looks_like_checkout_frame(frame_text):
                 return True
 
@@ -1562,7 +1563,7 @@ class EpicGames:
         if challenge_frame_urls:
             return True
 
-        page_text = await EpicGames._page_text(page)
+        page_text = await EpicGames._page_text(page, timeout=5000)
         if any(marker in page_text for marker in page_markers):
             return True
 
@@ -2210,128 +2211,188 @@ class EpicGames:
                 promotions = [p for p in promotions if p.id not in claimed_ids]
 
         for promotion in promotions:
-            url = promotion.url
-            game_title = promotion.title
-            if not await self._goto_product_page(page, url, game_title):
-                failed_urls.append(url)
-                continue
-
-            # 404 检测
-            title = await page.title()
-            if "404" in title or "Page Not Found" in title:
-                logger.error(f"❌ Invalid URL (404 Page): {url}")
-                failed_urls.append(url)
-                continue
-
-            # 处理年龄限制弹窗
-            try:
-                continue_btn = page.locator("//button//span[text()='Continue']")
-                if await continue_btn.is_visible():
-                    await continue_btn.click()
-            except Exception:
-                pass
-
-            # ------------------------------------------------------------
-            # 🔥 新思路：彻底解决按钮识别问题 (黑名单机制 + 智能点击)
-            # ------------------------------------------------------------
-
-            # 1. 找到当前商店的购买 CTA（轮询全部候选选择器，避免慢速线路未渲染完误判）
-            purchase_btn = await self._find_purchase_cta(page, timeout_ms=12000)
-
-            # 2. 如果等待后依然未找到可见购买按钮：
-            #    不再通过扫描整页文本来假定“已拥有”（见 Issue #41），仅以订单历史中的
-            #    offerId 记录作为权威拥有证据；否则保存现场并标记为未确认失败。
-            cta_visible = False
-            with suppress(Exception):
-                cta_visible = await purchase_btn.is_visible()
-            if not cta_visible:
-                if await self._is_promotion_in_order_history(promotion):
-                    logger.success(
-                        "Purchase button not visible, but promotion is confirmed in order history - "
-                        "title='{}' url='{}'",
-                        game_title,
-                        url,
-                    )
-                    continue
+            if self._page_unresponsive:
                 logger.warning(
-                    "Could not locate a visible purchase CTA button; marking promotion as "
-                    "unconfirmed instead of assuming owned - title='{}' url='{}'",
+                    "Skipping promotion because the page is unresponsive - title='{}' url='{}'",
+                    promotion.title,
+                    promotion.url,
+                )
+                failed_urls.append(promotion.url)
+                continue
+
+            outcome = await self._claim_promotion_with_budget(page, promotion)
+            if outcome == "claimed":
+                instant_claimed += 1
+            elif outcome == "cart":
+                has_pending_cart_items = True
+            elif outcome == "failed":
+                failed_urls.append(promotion.url)
+
+        return has_pending_cart_items, instant_claimed, failed_urls
+
+    async def _claim_promotion_with_budget(
+        self, page: Page, promotion: PromotionGame
+    ) -> str:
+        """Run one promotion behind a wall-clock budget.
+
+        A wedged renderer (for example right after Epic's "Device not supported"
+        modal on a Windows-only title) makes every Playwright call hang forever.
+        The budget guarantees one bad title cannot consume the whole run.
+        """
+        budget = float(getattr(settings, "PROMOTION_TIMEOUT_SECONDS", 0) or 0)
+        if budget <= 0:
+            return await self._claim_promotion(page, promotion)
+
+        try:
+            return await asyncio.wait_for(
+                self._claim_promotion(page, promotion), timeout=budget
+            )
+        except asyncio.TimeoutError:
+            logger.error(
+                "Promotion claim exceeded its {:.0f}s budget; skipping - title='{}' url='{}'",
+                budget,
+                promotion.title,
+                promotion.url,
+            )
+            await self._recover_page_after_promotion_timeout(page, promotion.url)
+            return "failed"
+
+    async def _recover_page_after_promotion_timeout(self, page: Page, url: str) -> None:
+        with suppress(Exception):
+            await asyncio.wait_for(
+                EpicGames._capture_purchase_debug(page, "promotion_timeout", url),
+                timeout=25,
+            )
+        try:
+            await asyncio.wait_for(
+                page.goto(URL_CLAIM, wait_until="domcontentloaded", timeout=30000),
+                timeout=45,
+            )
+            logger.info("Page recovered after promotion timeout | current_url={}", page.url)
+        except Exception as err:
+            self._page_unresponsive = True
+            logger.error(
+                "Page recovery after promotion timeout failed; remaining promotions are skipped | "
+                "error_type={} | err={!r}",
+                type(err).__name__,
+                err,
+            )
+
+    async def _claim_promotion(self, page: Page, promotion: PromotionGame) -> str:
+        """Claim one promotion. Returns claimed / cart / skipped / failed."""
+        url = promotion.url
+        game_title = promotion.title
+        if not await self._goto_product_page(page, url, game_title):
+            return "failed"
+
+        # 404 检测
+        title = await page.title()
+        if "404" in title or "Page Not Found" in title:
+            logger.error(f"❌ Invalid URL (404 Page): {url}")
+            return "failed"
+
+        # 处理年龄限制弹窗
+        try:
+            continue_btn = page.locator("//button//span[text()='Continue']")
+            if await continue_btn.is_visible():
+                await continue_btn.click()
+        except Exception:
+            pass
+
+        # ------------------------------------------------------------
+        # 🔥 新思路：彻底解决按钮识别问题 (黑名单机制 + 智能点击)
+        # ------------------------------------------------------------
+
+        # 1. 找到当前商店的购买 CTA（轮询全部候选选择器，避免慢速线路未渲染完误判）
+        purchase_btn = await self._find_purchase_cta(page, timeout_ms=12000)
+
+        # 2. 如果等待后依然未找到可见购买按钮：
+        #    不再通过扫描整页文本来假定“已拥有”（见 Issue #41），仅以订单历史中的
+        #    offerId 记录作为权威拥有证据；否则保存现场并标记为未确认失败。
+        cta_visible = False
+        with suppress(Exception):
+            cta_visible = await purchase_btn.is_visible()
+        if not cta_visible:
+            if await self._is_promotion_in_order_history(promotion):
+                logger.success(
+                    "Purchase button not visible, but promotion is confirmed in order history - "
+                    "title='{}' url='{}'",
                     game_title,
                     url,
                 )
-                await self._capture_purchase_debug(page, "button_missing", url)
-                failed_urls.append(url)
-                continue
-
-            # 3. 获取按钮上下文
-            btn_text, _container_text, disabled, aria_disabled = (
-                await self._log_purchase_button_context(page, purchase_btn, url)
+                return "skipped"
+            logger.warning(
+                "Could not locate a visible purchase CTA button; marking promotion as "
+                "unconfirmed instead of assuming owned - title='{}' url='{}'",
+                game_title,
+                url,
             )
-            btn_text_upper = btn_text.upper()
+            await self._capture_purchase_debug(page, "button_missing", url)
+            return "failed"
 
-            logger.debug(f"👉 Found Button: '{btn_text}'")
+        # 3. 获取按钮上下文
+        btn_text, _container_text, disabled, aria_disabled = (
+            await self._log_purchase_button_context(page, purchase_btn, url)
+        )
+        btn_text_upper = btn_text.upper()
 
-            # 4. 严格拥有判断：仅当按钮本身明确显示已拥有文案时才直接跳过；
-            #    普通 disabled（如 Loading / Unavailable / Coming Soon）不能直接当成已入库。
-            if any(marker in btn_text_upper for marker in STRICT_OWNED_BUTTON_MARKERS):
+        logger.debug(f"👉 Found Button: '{btn_text}'")
+
+        # 4. 严格拥有判断：仅当按钮本身明确显示已拥有文案时才直接跳过；
+        #    普通 disabled（如 Loading / Unavailable / Coming Soon）不能直接当成已入库。
+        if any(marker in btn_text_upper for marker in STRICT_OWNED_BUTTON_MARKERS):
+            logger.success(
+                f"Game already claimed / already in library - title='{game_title}' text='{btn_text}' url='{url}'"
+            )
+            return "skipped"
+
+        if disabled is not None or aria_disabled == "true":
+            await self._capture_purchase_debug(page, "button_disabled", url)
+            if await self._is_promotion_in_order_history(promotion):
                 logger.success(
-                    f"Game already claimed / already in library - title='{game_title}' text='{btn_text}' url='{url}'"
-                )
-                continue
-
-            if disabled is not None or aria_disabled == "true":
-                await self._capture_purchase_debug(page, "button_disabled", url)
-                if await self._is_promotion_in_order_history(promotion):
-                    logger.success(
-                        "Purchase button is disabled and promotion is confirmed in order history - "
-                        "title='{}' text='{}' url='{}'",
-                        game_title,
-                        btn_text,
-                        url,
-                    )
-                    continue
-                logger.warning(
-                    "Purchase button is disabled without ownership evidence; marking unconfirmed - "
+                    "Purchase button is disabled and promotion is confirmed in order history - "
                     "title='{}' text='{}' url='{}'",
                     game_title,
                     btn_text,
                     url,
                 )
-                failed_urls.append(url)
-                continue
+                return "skipped"
+            logger.warning(
+                "Purchase button is disabled without ownership evidence; marking unconfirmed - "
+                "title='{}' text='{}' url='{}'",
+                game_title,
+                btn_text,
+                url,
+            )
+            return "failed"
 
-            # 5. 白名单检查 (Add to Cart 特殊处理)
-            # 如果包含 'CART'，说明是加入购物车流程
-            if "CART" in btn_text_upper:
-                logger.debug(f"🛒 Logic: Add To Cart - {url=}")
-                if not await self._click_purchase_button(page, purchase_btn, url):
-                    failed_urls.append(url)
-                    continue
-                has_pending_cart_items = True
-                continue
-
-            # 6. 默认处理 (盲点逻辑)
-            # 只要不是黑名单，也不是购物车，统统当做 "Get/Purchase" 直接点击！
-            # 不管它写的是 'Get', 'Free', 'Purchase', 'Buy Now'，只要 API 说是免费的，我们就点！
-            logger.debug(f"⚡️ Logic: Aggressive Click (Text: {btn_text}) - {url=}")
-            if await EpicGames._is_device_not_supported_visible(page):
-                logger.warning(
-                    f"Pre-click: device not supported modal detected, dismissing first. {url=}"
-                )
-                await EpicGames._handle_device_not_supported_modal(page, url, timeout_ms=5000)
-
+        # 5. 白名单检查 (Add to Cart 特殊处理)
+        # 如果包含 'CART'，说明是加入购物车流程
+        if "CART" in btn_text_upper:
+            logger.debug(f"🛒 Logic: Add To Cart - {url=}")
             if not await self._click_purchase_button(page, purchase_btn, url):
-                failed_urls.append(url)
-                continue
+                return "failed"
+            return "cart"
 
-            await self._handle_device_not_supported_modal(page, url)
+        # 6. 默认处理 (盲点逻辑)
+        # 只要不是黑名单，也不是购物车，统统当做 "Get/Purchase" 直接点击！
+        # 不管它写的是 'Get', 'Free', 'Purchase', 'Buy Now'，只要 API 说是免费的，我们就点！
+        logger.debug(f"⚡️ Logic: Aggressive Click (Text: {btn_text}) - {url=}")
+        if await EpicGames._is_device_not_supported_visible(page):
+            logger.warning(
+                f"Pre-click: device not supported modal detected, dismissing first. {url=}"
+            )
+            await EpicGames._handle_device_not_supported_modal(page, url, timeout_ms=5000)
 
-            # 点击后，转入即时结账流程
-            if await self._handle_instant_checkout(page, promotion):
-                instant_claimed += 1
-            else:
-                failed_urls.append(url)
-            # ------------------------------------------------------------
+        if not await self._click_purchase_button(page, purchase_btn, url):
+            return "failed"
+
+        await self._handle_device_not_supported_modal(page, url)
+
+        # 点击后，转入即时结账流程
+        if await self._handle_instant_checkout(page, promotion):
+            return "claimed"
+        return "failed"
 
         return has_pending_cart_items, instant_claimed, failed_urls
 
@@ -2474,3 +2535,4 @@ class EpicGames:
             )
         elif not has_cart_items:
             logger.success("🎉 Process completed (No cart items pending)")
+
