@@ -188,6 +188,28 @@ def _clamp_points_into_bounds(
     return clamped
 
 
+def _remap_normalized_points(
+    points: list[Any],
+    *,
+    challenge_bbox: dict[str, float] | None,
+    scale: float = 1000.0,
+) -> list[_RemappedPoint] | None:
+    """Map answers that use the common 0-1000 normalized coordinate space."""
+    if not points or challenge_bbox is None:
+        return None
+    width = float(challenge_bbox["width"])
+    height = float(challenge_bbox["height"])
+    x_min = float(challenge_bbox["x"])
+    y_min = float(challenge_bbox["y"])
+    remapped: list[_RemappedPoint] = []
+    for point in points:
+        x, y = float(point.x), float(point.y)
+        if not (0.0 <= x <= scale and 0.0 <= y <= scale):
+            return None
+        remapped.append(_RemappedPoint(x_min + x * width / scale, y_min + y * height / scale))
+    return remapped
+
+
 def _remap_image_space_points(
     points: list[Any],
     *,
@@ -282,7 +304,13 @@ def _build_point_prompt(
         )
     else:
         return user_prompt
-    return f"{user_prompt}\n\n{constraint}"
+    hint = (
+        "The coordinate grid image is a rescaled view of the challenge: its axis tick "
+        "labels are the page coordinates. Read the tick labels and answer with those label "
+        f"values (x between {x_min:.0f} and {x_max:.0f}, y between {y_min:.0f} and {y_max:.0f}); "
+        "do NOT answer with the image's own pixel positions."
+    )
+    return f"{user_prompt}\n\n{constraint}\n{hint}"
 
 
 def _is_count_selection_question(question: str) -> bool:
@@ -837,27 +865,40 @@ def apply_hcaptcha_drag_patch() -> None:
                         clickable_bounds=clickable_bounds,
                     )
                     if validation_error is not None and challenge_bbox is not None:
-                        remapped_points = _remap_image_space_points(
-                            points,
-                            challenge_screenshot=raw,
-                            challenge_bbox=challenge_bbox,
-                        )
-                        if remapped_points is not None and (
-                            _point_answer_validation_error(
-                                remapped_points,
-                                challenge_bbox=challenge_bbox,
-                                clickable_bounds=clickable_bounds,
-                            )
-                            is None
+                        for remap_label, remapped_points in (
+                            (
+                                "challenge image pixels",
+                                _remap_image_space_points(
+                                    points,
+                                    challenge_screenshot=raw,
+                                    challenge_bbox=challenge_bbox,
+                                ),
+                            ),
+                            (
+                                "0-1000 normalized",
+                                _remap_normalized_points(points, challenge_bbox=challenge_bbox),
+                            ),
                         ):
-                            logger.warning(
-                                "Remapped hCaptcha points from challenge image space to page space | "
-                                "original={} remapped={}",
-                                [(point.x, point.y) for point in points],
-                                [(point.x, point.y) for point in remapped_points],
-                            )
-                            points = remapped_points
-                            validation_error = None
+                            if remapped_points is None:
+                                continue
+                            if (
+                                _point_answer_validation_error(
+                                    remapped_points,
+                                    challenge_bbox=challenge_bbox,
+                                    clickable_bounds=clickable_bounds,
+                                )
+                                is None
+                            ):
+                                logger.warning(
+                                    "Remapped hCaptcha points from {} to page space | "
+                                    "original={} remapped={}",
+                                    remap_label,
+                                    [(point.x, point.y) for point in points],
+                                    [(point.x, point.y) for point in remapped_points],
+                                )
+                                points = remapped_points
+                                validation_error = None
+                                break
                     if validation_error is not None:
                         clamped_points = _clamp_points_into_bounds(
                             points,
