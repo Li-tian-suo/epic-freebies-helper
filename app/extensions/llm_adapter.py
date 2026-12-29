@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 import ast
 import base64
 import json
@@ -233,7 +233,12 @@ def _normalize_glm_response_text(text: str) -> str:
 
 
 def _extract_challenge_type(text: str) -> str | None:
-    stripped = text.strip().strip('"').strip("'")
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = stripped.strip("`").strip()
+        if stripped.lower().startswith("json"):
+            stripped = stripped[4:].strip()
+    stripped = stripped.strip().strip('`').strip('"').strip("'").strip()
     if stripped in KNOWN_CHALLENGE_TYPES:
         return stripped
     return None
